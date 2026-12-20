@@ -1,0 +1,99 @@
+name: WZRY Poki Cloud Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_sha:
+        description: Poki source commit verified for the screenshot bridge patch
+        default: 977f7497cb2b6a4e01dcf1029bdb5d1bdb099131
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build patched Poki external IPA
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - name: Check out the fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Preserve the screenshot patch before selecting the base commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s .github/wzry/poki_screenshot_bridge.patch
+          cp .github/wzry/poki_screenshot_bridge.patch "$RUNNER_TEMP/wzry.patch"
+          shasum -a 256 "$RUNNER_TEMP/wzry.patch"
+
+      - name: Select the verified Poki base commit
+        shell: bash
+        env:
+          BASE_SHA: ${{ inputs.base_sha }}
+        run: |
+          set -euo pipefail
+          git checkout --detach "$BASE_SHA"
+          test "$(git rev-parse HEAD)" = "$BASE_SHA"
+          test -s .github/actions/build-ipa/action.yml
+
+      - name: Apply and verify the screenshot bridge patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git apply --check "$RUNNER_TEMP/wzry.patch"
+          git apply "$RUNNER_TEMP/wzry.patch"
+          git diff --check
+          test "$(git diff --name-only | wc -l | tr -d ' ')" = "3"
+          grep -F 'x-poki-screenshot' native/ios-app/Poki/Connectors/ConnectorTools.swift
+          grep -F 'screenshot:' native/ios-app/Poki/Chat/ChatModel.swift
+
+      - id: build
+        name: Build with Poki's official unsigned-IPA action
+        uses: ./.github/actions/build-ipa
+        with:
+          build: ${{ github.run_number }}
+          editions: external
+
+      - name: Verify outputs and add build provenance
+        shell: bash
+        env:
+          BASE_SHA: ${{ inputs.base_sha }}
+        run: |
+          set -euo pipefail
+          test -s out/Poki-external-unsigned.ipa
+          test -s out/Poki-signing.zip
+          test -s out/SHA256SUMS
+          (cd out && shasum -a 256 -c SHA256SUMS)
+          printf '%s\n' "$BASE_SHA" > out/WZRY_BASE_SHA.txt
+          cp "$RUNNER_TEMP/wzry.patch" out/poki_screenshot_bridge.patch
+          {
+            printf 'Poki base commit: %s\n' "$BASE_SHA"
+            printf 'GitHub run: %s\n' "$GITHUB_RUN_ID"
+            printf 'Edition: external\n'
+            printf 'Patch SHA256: '
+            shasum -a 256 "$RUNNER_TEMP/wzry.patch" | awk '{print $1}'
+            printf '\nApplied source changes:\n'
+            git diff --stat
+          } > out/WZRY_BUILD.txt
+
+      - name: Upload the unsigned IPA and signing materials
+        uses: actions/upload-artifact@v4
+        with:
+          name: Poki-unsigned
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload failure logs
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: WZRY-Poki-build-logs
+          path: build/app-external.log
+          if-no-files-found: ignore
+          retention-days: 7
