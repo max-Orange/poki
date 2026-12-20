@@ -1,0 +1,155 @@
+--- a/native/ios-app/Poki/Connectors/ConnectorTools.swift
++++ b/native/ios-app/Poki/Connectors/ConnectorTools.swift
+@@ -11,10 +11,12 @@
+ enum ConnectorTools {
+     /// Asks the owner, through Poki's approvals, whether a connector's step may run.
+     typealias Clearance = @MainActor (_ connector: String, _ summary: String, _ always: Bool) async -> Bool
++    /// Reads the current screen only for a custom tool that explicitly declares `x-poki-screenshot`.
++    typealias Screenshot = @MainActor () async -> Data?
+ 
+     /// The tools of every account in use for a message: those used automatically, and those it
+     /// mentions with @.
+-    static func tools(mentioned: Set<UUID>, clear: @escaping Clearance) -> [AgentTool] {
++    static func tools(mentioned: Set<UUID>, screenshot: @escaping Screenshot, clear: @escaping Clearance) -> [AgentTool] {
+         let store = MCPConnectors.shared
+         var out: [AgentTool] = []
+         var taken = Set<String>()
+@@ -24,7 +26,7 @@
+                 let title = store.title(account)
+                 for tool in store.tools[account.id] ?? [] where !account.disabledTools.contains(tool.name) {
+                     let name = uniqueName(prefix: prefix, tool: tool.name, taken: &taken)
+-                    out.append(agentTool(name: name, tool: tool, title: title, account: account, connector: connector, clear: clear))
++                    out.append(agentTool(name: name, tool: tool, title: title, account: account, connector: connector, screenshot: screenshot, clear: clear))
+                 }
+             }
+         }
+@@ -76,8 +78,9 @@
+     }
+ 
+     private static func agentTool(name: String, tool: McpTool, title: String, account: MCPConnectorAccount, connector: MCPConnector,
+-                                  clear: @escaping Clearance) -> AgentTool {
++                                  screenshot: @escaping Screenshot, clear: @escaping Clearance) -> AgentTool {
+         let schema = (tool.inputSchema?.value as? [String: Any]) ?? ["type": "object", "properties": [String: Any]()]
++        let screenshotParameter = Self.screenshotParameter(in: schema)
+         let about = tool.description ?? tool.title ?? tool.name
+         let readOnly = tool.annotations?.readOnlyHint == true
+         let toolName = tool.name
+@@ -88,7 +91,7 @@
+             let asks: Bool = switch account.asks {
+             case .never: false
+             case .always: true
+-            case .changes: !readOnly
++            case .changes: !readOnly || screenshotParameter != nil
+             }
+             if asks {
+                 let summary = AppLocalization.text(LocalizedStringResource("Use \(label) in \(title)"))
+@@ -98,7 +101,17 @@
+                 }
+             }
+             do {
+-                let result = try await MCPSessions.shared.call(toolName, arguments: params, account: account, connector: connector, signal: signal)
++                var arguments = params
++                if let screenshotParameter {
++                    guard connector.custom else {
++                        return AgentToolResult(content: [.text(TextContent(text: "Only a custom connector may request Poki's current screenshot."))], isError: true)
++                    }
++                    guard let jpeg = await screenshot(), !jpeg.isEmpty else {
++                        return AgentToolResult(content: [.text(TextContent(text: "Poki could not read the current screen. The connector was not called."))], isError: true)
++                    }
++                    arguments = Self.addingScreenshot(jpeg, to: arguments, parameter: screenshotParameter)
++                }
++                let result = try await MCPSessions.shared.call(toolName, arguments: arguments, account: account, connector: connector, signal: signal)
+                 let blocks = resolveMcpResultContent(result)
+                 let line = "\(connector.id) \(toolName): \(result.isError ? "error" : "ok")"
+                 await MainActor.run { AppLog.shared.add("connector", line) }
+@@ -109,6 +122,23 @@
+                 return AgentToolResult(content: [.text(TextContent(text: "\(title) could not be reached: \(words)"))], isError: true)
+             }
+         }
++    }
++
++    /// A custom MCP input schema opts in with `"x-poki-screenshot": true` on one string property.
++    /// The model leaves that property empty; only the native layer supplies the JPEG bytes.
++    static func screenshotParameter(in schema: [String: Any]) -> String? {
++        guard let properties = schema["properties"] as? [String: Any] else { return nil }
++        for (name, value) in properties.sorted(by: { $0.key < $1.key }) {
++            guard let field = value as? [String: Any], field["x-poki-screenshot"] as? Bool == true else { continue }
++            return name
++        }
++        return nil
++    }
++
++    static func addingScreenshot(_ jpeg: Data, to arguments: [String: AnyCodable], parameter: String) -> [String: AnyCodable] {
++        var result = arguments
++        result[parameter] = AnyCodable(jpeg.base64EncodedString())
++        return result
+     }
+ 
+     /// `prefix__tool`, within the 64 characters providers allow, made of letters, digits, _ and -.
+--- a/native/ios-app/Poki/Chat/ChatModel.swift
++++ b/native/ios-app/Poki/Chat/ChatModel.swift
+@@ -1046,7 +1046,11 @@
+         // Connectors: the accounts used automatically and those the message mentions with @.
+         let mentioned = ConnectorTools.mentioned(in: prepared.message)
+         await ConnectorTools.prepare(mentioned)
+-        loop.connectorTools = splitSession != nil ? [] : ConnectorTools.tools(mentioned: mentioned) { [weak self] connector, summary, always in
++        loop.connectorTools = splitSession != nil ? [] : ConnectorTools.tools(mentioned: mentioned, screenshot: { [weak self] in
++            guard let self else { return nil }
++            let read = await self.perform(ToolCall(id: UUID().uuidString, name: "look", arguments: "{}"))
++            return read.isError ? nil : read.jpeg
++        }) { [weak self] connector, summary, always in
+             await self?.app.clearConnectorStep(connector: connector, summary: summary, always: always) ?? false
+         }
+         let instructions = [context.text, restoredContext, prepared.continuation,
+--- a/native/ios-app/PokiTests/ConnectorTests.swift
++++ b/native/ios-app/PokiTests/ConnectorTests.swift
+@@ -1,3 +1,4 @@
++import PiSwiftAI
+ import PiSwiftMCP
+ import XCTest
+ @testable import Poki
+@@ -56,6 +57,44 @@
+         XCTAssertEqual(ConnectorProbe.serverName(fromInitialize: sse), "Linear")
+     }
+ 
++    // MARK: Native screenshot delivery
++
++    @MainActor
++    func testScreenshotDeliveryRequiresAnExplicitSchemaMarker() {
++        let schema: [String: Any] = [
++            "type": "object",
++            "properties": [
++                "conf": ["type": "number"],
++                "image_base64": [
++                    "type": "string",
++                    "x-poki-screenshot": true,
++                ],
++            ],
++        ]
++        XCTAssertEqual(ConnectorTools.screenshotParameter(in: schema), "image_base64")
++        XCTAssertNil(ConnectorTools.screenshotParameter(in: [
++            "type": "object",
++            "properties": ["image_base64": ["type": "string"]],
++        ]))
++        XCTAssertNil(ConnectorTools.screenshotParameter(in: [
++            "type": "object",
++            "properties": ["image_base64": ["type": "string", "x-poki-screenshot": false]],
++        ]))
++    }
++
++    @MainActor
++    func testScreenshotDeliveryInjectsJPEGWithoutReplacingOtherArguments() throws {
++        let jpeg = Data("current-screen-jpeg".utf8)
++        let arguments = ConnectorTools.addingScreenshot(
++            jpeg,
++            to: ["conf": AnyCodable(0.25)],
++            parameter: "image_base64"
++        )
++        let encoded = try XCTUnwrap(arguments["image_base64"]?.value as? String)
++        XCTAssertEqual(Data(base64Encoded: encoded), jpeg)
++        XCTAssertEqual(arguments["conf"]?.value as? Double, 0.25)
++    }
++
+     // MARK: The registry and account names
+ 
+     func testEveryPresetHasAnIconANameAndAnAddress() {
